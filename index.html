@@ -7,7 +7,7 @@
   <meta name="description" content="Expediente personal de rendimiento físico para futbolistas.">
   <title>Football Performance Profile</title>
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="icon" href="icons/icon-192.svg" type="image/png">
   <style>
     :root{
       color-scheme:light;
@@ -96,6 +96,8 @@
     @media(max-width:520px){.grid.cards-4,.grid.cards-3,.grid.cards-2{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.panel{padding:12px;border-radius:7px}.summary-grid{gap:7px}.summary-tile{padding:11px}.summary-value{font-size:21px}.stat-value{font-size:20px}.cap-card{padding:11px;min-height:133px}.cap-name{font-size:10px}.cap-value{font-size:18px}.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.top-actions .btn{padding:7px 8px;font-size:9px}.topbar{align-items:center}.section-head{align-items:flex-start}.section-head .btn{padding:7px 9px}.profile-metrics{margin-left:0}.profile-strip{gap:9px}.avatar{width:36px;height:36px}.modal{padding:15px}.goal-numbers{gap:10px}.detail-header{display:block}.detail-header .btn{margin-top:10px}.upload-box{display:block}.upload-box .btn{margin-top:12px}.quick-add-grid{grid-template-columns:1fr}.overview-actions .btn{flex:1}.overview-head h2{font-size:16px}.section-rule{margin:20px 0 10px}}
     @media(max-width:360px){.mobile-nav button{font-size:7px}.main{padding-left:10px;padding-right:10px}.summary-value{font-size:19px}.top-actions .btn{font-size:8px;padding:6px 7px}}
   </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="./cloud-config.js"></script>
 </head>
 <body>
 <div class="shell">
@@ -194,7 +196,21 @@ function mergeState(saved){const out=structuredClone(DEFAULT_STATE);if(saved&&ty
 function openDB(){return new Promise((resolve,reject)=>{if(!('indexedDB'in window)){reject(new Error('IndexedDB no disponible'));return}const req=indexedDB.open(DB_NAME,DB_VERSION);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(STORE))req.result.createObjectStore(STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
 async function loadState(){try{db=await openDB();const v=await new Promise((resolve,reject)=>{const r=db.transaction(STORE,'readonly').objectStore(STORE).get('app');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});state=mergeState(v);return}catch(e){console.warn('IndexedDB no disponible; se usa almacenamiento local alternativo',e);try{const v=JSON.parse(localStorage.getItem('fpp-state')||'null');state=mergeState(v)}catch(_){state=structuredClone(DEFAULT_STATE)}}}
 let saveTimer=null;
-async function saveState(){clearTimeout(saveTimer);$('#saveStatus').textContent='Guardando…';saveTimer=setTimeout(async()=>{try{if(db){await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(state,'app');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)})}else localStorage.setItem('fpp-state',JSON.stringify(state));$('#saveStatus').textContent='Guardado localmente'}catch(e){$('#saveStatus').textContent='Error al guardar';toast('No se pudo guardar: revisa el espacio disponible')}} ,120)}
+async function saveState(){
+ clearTimeout(saveTimer);
+ $('#saveStatus').textContent=cloudUser&&cloudBootstrapped?'Guardando y sincronizando…':'Guardando…';
+ saveTimer=setTimeout(async()=>{
+  try{
+   if(db)await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(state,'app');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)});
+   else localStorage.setItem('fpp-state',JSON.stringify(state));
+   localStorage.setItem('fpp-local-modified-at',new Date().toISOString());
+   if(cloudUser&&cloudBootstrapped){
+    try{await pushCloudState()}
+    catch(e){console.warn('Sincronización pendiente; datos guardados localmente',e);$('#saveStatus').textContent='Guardado local · nube pendiente'}
+   }else $('#saveStatus').textContent='Guardado localmente';
+  }catch(e){$('#saveStatus').textContent='Error al guardar';toast('No se pudo guardar: revisa el espacio disponible')}
+ },180);
+}
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),2800)}
 function getExercise(name){const all=[...EXERCISES,...state.customExercises];return all.find(e=>e.name.toLowerCase()===String(name||'').toLowerCase())||null}
 function exerciseList(cap){return [...EXERCISES,...state.customExercises].filter(e=>!cap||e.capacity===cap)}
@@ -251,8 +267,170 @@ function renderHome(){
   ${recent.length?`<div class="panel table-wrap"><table><thead><tr><th>Fecha</th><th>Registro</th><th>Tipo</th><th>Resultado</th></tr></thead><tbody>${recent.map(r=>`<tr><td>${dateFmt(r.date)}</td><td class="td-main">${esc(r.title)}</td><td><span class="pill">${esc(r.kind)}</span></td><td>${safeNumber(r.value,2)} ${esc(r.unit||'')}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty"><b>Tu histórico empieza aquí</b>Registra una evaluación, una serie válida de fuerza o una medición corporal.</div>'}
  `;
 }
+
+let cloudClient=null,cloudUser=null,cloudChannel=null,cloudBootstrapped=false,activeCloudUserId=null,lastCloudUpdatedAt=null,cloudSyncInProgress=false,cloudStatusMessage='Guardado localmente';
+function cloudSettings(){return window.FPP_CLOUD_CONFIG||{url:'',anonKey:''}}
+function cloudIsConfigured(){const c=cloudSettings();return !!(c.url&&c.anonKey&&window.supabase&&typeof window.supabase.createClient==='function')}
+function hasMeaningfulData(d=state){return !!((d.weights||[]).length||(d.strengthSets||[]).length||(d.assessments||[]).length||(d.goals||[]).length||(d.customExercises||[]).length||(d.standards||[]).length||(d.importLog||[]).length||Object.entries(d.profile||{}).some(([k,v])=>k!=='name'&&v!==''&&v!==null&&v!==undefined))}
+function updateCloudStatus(msg){cloudStatusMessage=msg;const t=$('#cloudStatusText');if(t)t.textContent=msg;const top=$('#saveStatus');if(top)top.textContent=cloudUser&&cloudBootstrapped?msg:'Guardado localmente'}
+function setCloudMessage(msg,kind='info'){const el=$('#cloudMessage');if(!el)return;el.className=kind==='error'?'warning-box':kind==='success'?'hevy-status':'small muted';el.textContent=msg}
+function renderCloudPanel(){
+ if(!cloudIsConfigured())return '<div class="panel"><div class="warning-box">La sincronización necesita la configuración pública de Supabase. Los registros siguen guardándose en este dispositivo.</div></div>';
+ if(!cloudUser)return '<div class="section-head"><div><h2 class="section-title">Sincronización en la nube</h2><p class="section-desc">Usa la misma cuenta en tu móvil y ordenador.</p></div><span class="pill warn">Sin iniciar sesión</span></div><div class="panel"><div class="form-grid"><div class="field"><label>Correo electrónico</label><input id="cloudEmail" type="email" autocomplete="email" placeholder="tu correo"></div><div class="field"><label>Contraseña</label><input id="cloudPassword" type="password" autocomplete="current-password" placeholder="Mínimo 8 caracteres"></div></div><div class="kpi-row" style="margin-top:12px"><button class="btn primary" data-action="cloud-signup">Crear cuenta</button><button class="btn" data-action="cloud-login">Iniciar sesión</button></div><p id="cloudMessage" class="hint">Si la confirmación de correo está activada, confirma el mensaje que recibas y vuelve a iniciar sesión.</p></div>';
+ return '<div class="section-head"><div><h2 class="section-title">Sincronización en la nube</h2><p class="section-desc">Los registros se sincronizan con tu cuenta personal.</p></div><span class="pill green">Cuenta conectada</span></div><div class="panel"><div class="cap-top"><div><b>'+esc(cloudUser.email||'Cuenta personal')+'</b><p id="cloudStatusText" class="small muted">'+esc(cloudStatusMessage)+'</p></div><span class="pill green">Privada</span></div><div class="kpi-row" style="margin-top:12px"><button class="btn primary" data-action="cloud-sync">Sincronizar ahora</button><button class="btn" data-action="cloud-signout">Cerrar sesión</button></div><p id="cloudMessage" class="hint">Tus datos se conservan también localmente. Mantén copias JSON como respaldo independiente.</p></div>';
+}
+async function writeCloudLocalState(){
+ if(db){await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(state,'app');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)})}
+ else localStorage.setItem('fpp-state',JSON.stringify(state));
+}
+async function pushCloudState(){
+ if(!cloudClient||!cloudUser||!cloudBootstrapped||cloudSyncInProgress)return;
+ cloudSyncInProgress=true;updateCloudStatus('Sincronizando…');
+ try{
+  const stamp=new Date().toISOString();
+  const result=await cloudClient.from('fpp_user_data').upsert({user_id:cloudUser.id,data:state,updated_at:stamp},{onConflict:'user_id'}).select('updated_at').single();
+  if(result.error)throw result.error;
+  lastCloudUpdatedAt=result.data?.updated_at||stamp;
+  localStorage.setItem('fpp-cloud-user-id',cloudUser.id);
+  localStorage.setItem('fpp-cloud-last-sync',lastCloudUpdatedAt);
+  localStorage.setItem('fpp-local-modified-at',lastCloudUpdatedAt);
+  updateCloudStatus('Sincronizado en la nube');
+ }finally{cloudSyncInProgress=false}
+}
+async function fetchCloudRow(){
+ const result=await cloudClient.from('fpp_user_data').select('data,updated_at').eq('user_id',cloudUser.id).maybeSingle();
+ if(result.error)throw result.error;
+ return result.data;
+}
+async function applyCloudRow(row){
+ cloudSyncInProgress=true;
+ try{
+  state=mergeState(row.data||{});
+  await writeCloudLocalState();
+  lastCloudUpdatedAt=row.updated_at||new Date().toISOString();
+  localStorage.setItem('fpp-cloud-user-id',cloudUser.id);
+  localStorage.setItem('fpp-cloud-last-sync',lastCloudUpdatedAt);
+  localStorage.setItem('fpp-local-modified-at',lastCloudUpdatedAt);
+  renderCurrent();
+  updateCloudStatus('Sincronizado en la nube');
+ }finally{cloudSyncInProgress=false}
+}
+async function bootstrapCloudUser(){
+ const row=await fetchCloudRow();
+ const marker=localStorage.getItem('fpp-cloud-user-id');
+ const localModified=localStorage.getItem('fpp-local-modified-at');
+ if(!row){cloudBootstrapped=true;await pushCloudState();return}
+ if(marker===cloudUser.id){
+  if(localModified&&Date.parse(localModified)>Date.parse(row.updated_at||'')){cloudBootstrapped=true;await pushCloudState()}
+  else await applyCloudRow(row);
+  return;
+ }
+ if(hasMeaningfulData(state)&&hasMeaningfulData(row.data||{})){
+  const useCloud=confirm('Esta cuenta ya tiene datos en la nube y este dispositivo también contiene registros locales.\n\nAceptar: exportar una copia local y descargar los datos de la nube.\nCancelar: conservar los datos locales y subirlos a la nube, sustituyendo la versión remota.');
+  if(useCloud){backup();await applyCloudRow(row)}
+  else{cloudBootstrapped=true;await pushCloudState()}
+ }else await applyCloudRow(row);
+ localStorage.setItem('fpp-cloud-user-id',cloudUser.id);
+}
+function subscribeCloudChanges(){
+ if(!cloudClient||!cloudUser)return;
+ if(cloudChannel)cloudClient.removeChannel(cloudChannel);
+ cloudChannel=cloudClient.channel('fpp-sync-'+cloudUser.id)
+  .on('postgres_changes',{event:'UPDATE',schema:'public',table:'fpp_user_data',filter:'user_id=eq.'+cloudUser.id},payload=>{
+   const updated=payload.new?.updated_at;
+   if(!updated||updated===lastCloudUpdatedAt||cloudSyncInProgress)return;
+   fetchCloudRow().then(row=>{if(row&&row.updated_at!==lastCloudUpdatedAt)applyCloudRow(row)}).catch(e=>console.warn('No se pudo actualizar desde otro dispositivo',e));
+  }).subscribe();
+}
+async function handleCloudSession(session){
+ if(!session){
+  cloudUser=null;cloudBootstrapped=false;activeCloudUserId=null;
+  if(cloudClient&&cloudChannel){await cloudClient.removeChannel(cloudChannel);cloudChannel=null}
+  updateCloudStatus('Guardado localmente');
+  if(currentPage==='profile')renderProfile();
+  return;
+ }
+ cloudUser=session.user;
+ if(activeCloudUserId===cloudUser.id&&cloudBootstrapped){if(currentPage==='profile')renderProfile();return}
+ activeCloudUserId=cloudUser.id;cloudBootstrapped=false;updateCloudStatus('Conectando con la nube…');
+ try{
+  await bootstrapCloudUser();
+  cloudBootstrapped=true;subscribeCloudChanges();
+  updateCloudStatus('Sincronizado en la nube');
+  toast('Cuenta conectada y datos sincronizados');
+ }catch(e){
+  console.error('Error de sincronización',e);
+  updateCloudStatus('Error de sincronización');
+  setCloudMessage('No se ha podido acceder a la nube. Comprueba las políticas y la configuración del proyecto. Tus datos locales siguen guardados.','error');
+ }
+ if(currentPage==='profile')renderProfile();
+}
+async function createCloudAccount(){
+ if(!cloudClient)return;
+ const email=$('#cloudEmail')?.value.trim(),password=$('#cloudPassword')?.value||'';
+ if(!email||password.length<8){setCloudMessage('Introduce un correo válido y una contraseña de al menos 8 caracteres.','error');return}
+ try{
+  setCloudMessage('Creando cuenta…');
+  const result=await cloudClient.auth.signUp({email,password,options:{emailRedirectTo:location.href.split('#')[0]}});
+  if(result.error)throw result.error;
+  if(result.data.session)await handleCloudSession(result.data.session);
+  else setCloudMessage('Cuenta creada. Revisa tu correo para confirmar la dirección y después inicia sesión.','success');
+ }catch(e){setCloudMessage(e.message||'No se pudo crear la cuenta.','error')}
+}
+async function loginCloudAccount(){
+ if(!cloudClient)return;
+ const email=$('#cloudEmail')?.value.trim(),password=$('#cloudPassword')?.value||'';
+ if(!email||!password){setCloudMessage('Introduce tu correo y contraseña.','error');return}
+ try{
+  setCloudMessage('Iniciando sesión…');
+  const result=await cloudClient.auth.signInWithPassword({email,password});
+  if(result.error)throw result.error;
+  await handleCloudSession(result.data.session);
+ }catch(e){setCloudMessage(e.message||'No se pudo iniciar sesión.','error')}
+}
+async function logoutCloudAccount(){
+ if(!cloudClient)return;
+ const result=await cloudClient.auth.signOut();
+ if(result.error){setCloudMessage(result.error.message,'error');return}
+ cloudUser=null;cloudBootstrapped=false;activeCloudUserId=null;
+ updateCloudStatus('Guardado localmente');
+ toast('Sesión cerrada; esta copia local se conserva');
+ if(currentPage==='profile')renderProfile();
+}
+async function syncCloudNow(){
+ if(!cloudUser){toast('Inicia sesión para sincronizar');return}
+ try{
+  const row=await fetchCloudRow();
+  const localModified=localStorage.getItem('fpp-local-modified-at');
+  const lastSync=localStorage.getItem('fpp-cloud-last-sync');
+  if(row&&localModified&&lastSync&&Date.parse(localModified)>Date.parse(lastSync))await pushCloudState();
+  else if(row)await applyCloudRow(row);
+  else await pushCloudState();
+  setCloudMessage('Sincronización completada.','success');
+  toast('Sincronización completada');
+ }catch(e){console.error(e);setCloudMessage('No se pudo sincronizar. Los cambios locales siguen guardados.','error')}
+}
+async function initCloud(){
+ if(!cloudIsConfigured())return;
+ const c=cloudSettings();
+ cloudClient=window.supabase.createClient(c.url,c.anonKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+ const result=await cloudClient.auth.getSession();
+ if(result.error)console.warn(result.error);
+ if(result.data?.session)await handleCloudSession(result.data.session);
+ cloudClient.auth.onAuthStateChange((_event,session)=>{setTimeout(()=>handleCloudSession(session).catch(e=>console.warn(e)),0)});
+}
+async function syncCloudOnFocus(){
+ if(!cloudUser||!cloudBootstrapped||!cloudClient||document.visibilityState!=='visible')return;
+ try{
+  const row=await fetchCloudRow();if(!row)return;
+  const localModified=localStorage.getItem('fpp-local-modified-at'),lastSync=localStorage.getItem('fpp-cloud-last-sync');
+  if(localModified&&lastSync&&Date.parse(localModified)>Date.parse(lastSync))await pushCloudState();
+  else if(row.updated_at!==lastCloudUpdatedAt)await applyCloudRow(row);
+ }catch(e){console.warn('Comprobación de nube omitida',e)}
+}
+
 function renderProfile(){const p=state.profile;const w=currentWeightStats();const unmatched=[...new Set(state.strengthSets.filter(s=>s.source==='Hevy CSV'&&!s.mapped).map(s=>s.rawExercise||s.exercise))];$('#page-profile').innerHTML=`
- <div class="section-head" style="margin-top:0"><div><h2 class="section-title">Ficha personal y deportiva</h2><p class="section-desc">Tu expediente personal. Los datos se guardan en este navegador.</p></div><button class="btn primary" data-action="save-profile">Guardar perfil</button></div>
+ <div class="section-head" style="margin-top:0"><div><h2 class="section-title">Ficha personal y deportiva</h2><p class="section-desc">Tu expediente personal. Los datos se guardan localmente y pueden sincronizarse con tu cuenta.</p></div><button class="btn primary" data-action="save-profile">Guardar perfil</button></div>
  <div class="panel"><div class="form-grid" id="profileForm">
   <div class="field"><label>Nombre del perfil</label><input name="name" value="${esc(p.name)}" placeholder="Mi perfil deportivo"></div>
   <div class="field"><label>Fecha de nacimiento</label><input name="birthDate" type="date" value="${esc(p.birthDate)}"></div>
@@ -266,6 +444,7 @@ function renderProfile(){const p=state.profile;const w=currentWeightStats();cons
   <div class="field"><label>Equipo actual (opcional)</label><input name="team" value="${esc(p.team)}"></div>
   <div class="field"><label>Temporada deportiva</label><input name="season" value="${esc(p.season)}" placeholder="2026/27"></div>
  </div><div class="form-actions"><button class="btn primary" data-action="save-profile">Guardar ficha</button></div></div>
+ ${renderCloudPanel()}
  <div class="section-head"><div><h2 class="section-title">Integración con Hevy</h2><p class="section-desc">Importa el historial de fuerza a partir de los CSV exportados desde Hevy.</p></div></div>
  <div class="hevy-status"><div class="symbol">↗</div><div><b>Importación CSV disponible · Conexión API no configurada</b><p>La API oficial requiere Hevy Pro y la clave debe guardarse en un servidor privado. Esta edición no incorpora backend ni solicita claves, para que no tengas que contratar servicios ni exponer tu cuenta.</p></div></div>
  <div class="grid cards-2" style="margin-top:12px"><div class="panel"><div class="cap-top"><b>Importar entrenamientos</b><span class="pill">CSV</span></div><p class="small muted">Selecciona el archivo exportado desde Hevy. Se conservará la fila original y se evitarán duplicados.</p><button class="btn primary" data-action="import-hevy">↑ Importar CSV de Hevy</button><div class="footnote">Hevy → Perfil → Ajustes → Exportar e importar datos → Exportar datos → Exportar entrenamientos.</div></div><div class="panel"><div class="cap-top"><b>Importar mediciones</b><span class="pill">CSV</span></div><p class="small muted">Importa un CSV de mediciones si contiene fecha y peso corporal.</p><button class="btn" data-action="import-measurements">↑ Importar CSV de mediciones</button><div class="footnote">También puedes añadir el peso manualmente en Nutrición y composición.</div></div></div>
@@ -323,13 +502,65 @@ function renderNutrition(){const n=state.nutrition,w=currentWeightStats(),calc=c
  <div class="section-head"><div><h2 class="section-title">Método y trazabilidad</h2><p class="section-desc">Cada dato conserva su fecha y método de medición.</p></div></div><div class="panel small muted">Mifflin–St Jeor: ecuación basada en peso, altura, edad y sexo. Cunningham: 500 + 22 × masa libre de grasa (kg). El gasto total se estima aplicando el factor de actividad seleccionado. La app no diagnostica, prescribe dietas ni ajusta objetivos de forma automática.</div>`}
 function field(label,name,value='',type='text',opts={}){if(type==='select'){return `<div class="field ${opts.full?'full':''}"><label>${esc(label)}</label><select name="${esc(name)}">${opts.options.map(o=>`<option value="${esc(o.value)}" ${String(value)===String(o.value)?'selected':''}>${esc(o.label)}</option>`).join('')}</select>${opts.hint?`<span class="hint">${esc(opts.hint)}</span>`:''}</div>`}return `<div class="field ${opts.full?'full':''}"><label>${esc(label)}</label><input name="${esc(name)}" type="${type}" value="${esc(value)}" ${opts.min!==undefined?`min="${opts.min}"`:''} ${opts.max!==undefined?`max="${opts.max}"`:''} ${opts.step?`step="${opts.step}"`:''} placeholder="${esc(opts.placeholder||'')}">${opts.hint?`<span class="hint">${esc(opts.hint)}</span>`:''}</div>`}
 function modalOptions(type){return `<option value="">Seleccionar...</option>${type}`}
+
+function assessmentFormHtml(cap,obj={},date=today()){
+ const config={
+  strength:{metrics:['1RM estimado','1RM real','Fuerza relativa','Fuerza isométrica','Mejor carga','Repeticiones','Otro'],units:['kg','kg/kg','N','Nm','reps','%'],metric:'1RM estimado',unit:'kg'},
+  power:{metrics:['Altura de salto','Potencia','RSI','Tiempo de vuelo','Tiempo de contacto','Distancia','Otro'],units:['cm','m','W','W/kg','m/s','s','ratio'],metric:'Altura de salto',unit:'cm'},
+  speed:{metrics:['Tiempo','Velocidad media','Velocidad máxima','Tiempo parcial','Otro'],units:['s','m/s','km/h'],metric:'Tiempo',unit:'s'},
+  cod:{metrics:['Tiempo','Déficit de cambio de dirección','Asimetría','Tiempo por lado','Otro'],units:['s','%'],metric:'Tiempo',unit:'s'},
+  aerobic:{metrics:['Distancia','Velocidad final','VAM','VO₂máx estimado','Frecuencia cardiaca','Etapa / nivel','Otro'],units:['m','km','km/h','m/s','ml/kg/min','bpm','nivel'],metric:'Distancia',unit:'m'},
+  anaerobic:{metrics:['Tiempo medio','Tiempo total','Mejor tiempo','Peor tiempo','Índice de decremento','Potencia media','Otro'],units:['s','%','W','W/kg'],metric:'Tiempo medio',unit:'s'},
+  other:{metrics:['Resultado','Tiempo','Distancia','Altura','Movilidad','Otro'],units:['puntos','kg','cm','m','s','km/h','m/s','W','W/kg','ml/kg/min','%','ratio'],metric:'Resultado',unit:'puntos'}
+ };
+ const c=config[cap]||config.other;
+ const tests=exerciseList(cap).map(e=>({value:e.name,label:e.name}));
+ const test=obj.test&&tests.some(t=>t.value===obj.test)?obj.test:(tests[0]?.value||'');
+ const metric=c.metrics.includes(obj.metric)?obj.metric:c.metric;
+ const unit=c.units.includes(obj.unit)?obj.unit:c.unit;
+ let out='<div class="form-grid">';
+ out+=field('Fecha','date',date,'date');
+ out+=field('Capacidad física','capacity',cap,'select',{options:CAPACITIES.map(x=>({value:x.id,label:x.name}))});
+ out+=field('Prueba / ejercicio','test',test,'select',{options:tests.length?tests:[{value:'',label:'Añade una prueba a la biblioteca'}]});
+ out+=field('Indicador','metric',metric,'select',{options:c.metrics.map(x=>({value:x,label:x}))});
+ out+=field('Resultado','value',obj.value??'','number',{step:'any'});
+ out+=field('Unidad','unit',unit,'select',{options:c.units.map(x=>({value:x,label:x}))});
+ if(cap==='speed')out+=field('Distancia del sprint (m)','distance',obj.distance??'','number',{step:'.1',min:0});
+ if(cap==='power'){
+  out+=field('Tiempo de vuelo (s)','flightTime',obj.flightTime??'','number',{step:'.001',min:0});
+  out+=field('Tiempo de contacto (s)','contactTime',obj.contactTime??'','number',{step:'.001',min:0});
+ }
+ if(cap==='cod'||cap==='strength')out+=field('Lado / condición','side',obj.side||'','select',{options:['','Derecha','Izquierda','Bilateral','N/A'].map(x=>({value:x,label:x||'No aplica'}))});
+ if(cap==='anaerobic')out+=field('Tiempos de cada sprint (s)','times',Array.isArray(obj.times)?obj.times.join(', '):(obj.times||''),'text',{full:true,placeholder:'Ej. 3.12, 3.18, 3.24, 3.31',hint:'Introduce una marca por repetición, separada por comas. Se calcularán mejor, peor, media, total e índice de decremento.'});
+ out+=field('Protocolo exacto','protocol',obj.protocol||'','text',{full:true,placeholder:'Distancia, pausas, salida, superficie, secuencia…'});
+ out+=field('Método / dispositivo','method',obj.method||'','text',{placeholder:'Fotocélulas, plataforma, GPS, cinta…'});
+ out+='<div class="field full"><label>Observaciones / condiciones</label><textarea name="notes" placeholder="Superficie, calzado, hora, fatiga, condiciones…">'+esc(obj.notes||'')+'</textarea></div>';
+ out+='</div>';
+ const hints={
+  strength:'Registra aquí un resultado de fuerza asociado a la prueba elegida. Las series de entrenamiento se anotan por separado.',
+  power:'Para CMJ o Drop Jump, introduce vuelo y contacto si quieres calcular el RSI.',
+  speed:'En un sprint, introduce el tiempo y la distancia para obtener la velocidad media.',
+  cod:'Anota el protocolo, el lado evaluado y las condiciones para que las comparaciones sean válidas.',
+  aerobic:'Conserva el protocolo y la unidad del test. No se asignan niveles sin un baremo documentado.',
+  anaerobic:'En pruebas RSA, introduce los tiempos de cada repetición para calcular los indicadores derivados.',
+  other:'Describe el protocolo y el método de medición para poder interpretar el resultado.'
+ };
+ return out+'<p class="hint">'+hints[cap]+'</p>';
+}
+function refreshAssessmentFields(){
+ if(!currentEdit||currentEdit.type!=='assessments')return;
+ const form=$('#modalForm');
+ const values=formObject(form);
+ $('#modalFields').innerHTML=assessmentFormHtml(values.capacity||'other',values,values.date||today());
+}
+
 function showModal(type,id=null){$('#modalForm .form-actions').style.display='flex';currentEdit={type,id};let obj=id?state[type].find(x=>x.id===id):null;const date=obj?.date||today();let html='',title='Nuevo registro';
  if(type==='weights'){
   title=obj?'Editar medición corporal':'Registrar peso y composición corporal';html=`<div class="form-grid">${field('Fecha','date',date,'date')}${field('Peso corporal (kg)','weight',obj?.weight??'','number',{step:'.1',min:30,max:250})}${field('% grasa corporal','bodyFat',obj?.bodyFat??'','number',{step:'.1',min:1,max:70})}${field('Masa muscular (kg)','muscleMass',obj?.muscleMass??'','number',{step:'.1',min:1,max:150})}${field('Masa libre de grasa (kg)','ffm',obj?.ffm??'','number',{step:'.1',min:1,max:180})}${field('Cintura (cm)','waist',obj?.waist??'','number',{step:'.1',min:30,max:200})}${field('Pecho (cm)','chest',obj?.chest??'','number',{step:'.1',min:20,max:200})}${field('Brazo (cm)','arm',obj?.arm??'','number',{step:'.1',min:10,max:100})}${field('Muslo (cm)','thigh',obj?.thigh??'','number',{step:'.1',min:20,max:120})}${field('Gemelo (cm)','calf',obj?.calf??'','number',{step:'.1',min:10,max:80})}${field('Método de medición','method',obj?.method||'Peso manual','select',{options:['Peso manual','Bioimpedancia','Pliegues cutáneos','DEXA','Otro'].map(x=>({value:x,label:x}))})}${field('Observaciones','notes',obj?.notes||'','text',{full:true,placeholder:'Condiciones, hora, dispositivo...'})}</div><p class="hint">Guarda siempre el método de composición corporal. Los métodos no se consideran intercambiables.</p>`;
  }else if(type==='strengthSets'){
   title=obj?'Editar serie de fuerza':'Registrar serie de fuerza';const exercises=exerciseList().filter(e=>e.supports1RM===true);html=`<div class="form-grid">${field('Ejercicio','exercise',obj?.exercise||'Back Squat','select',{options:exercises.map(e=>({value:e.name,label:e.name}))})}${field('Fecha','date',date,'date')}${field('Carga externa (kg)','load',obj?.load??'','number',{step:'.5',min:0,max:1000})}${field('Repeticiones','reps',obj?.reps??1,'number',{step:1,min:1,max:100})}${field('Lado (si procede)','side',obj?.side||'Bilateral','select',{options:['Bilateral','Derecho','Izquierdo','Ambos lados por separado'].map(x=>({value:x,label:x}))})}${field('Fórmula de estimación','formula',obj?.formula||state.settings.formula,'select',{options:[{value:'epley',label:'Epley'},{value:'brzycki',label:'Brzycki'},{value:'lombardi',label:'Lombardi'}]})}<div class="field full"><label class="checkline"><input type="checkbox" name="actualMax" ${obj?.actualMax?'checked':''}> Máximo real probado (solo 1 repetición)</label><label class="checkline"><input type="checkbox" name="warmup" ${obj?.warmup?'checked':''}> Serie de calentamiento (no se usa para estimar 1RM)</label></div><div class="field full"><label>Observaciones</label><textarea name="notes" placeholder="Carga total, carga por mancuerna, pierna, variante...">${esc(obj?.notes||'')}</textarea></div></div><p class="hint">El 1RM se estima automáticamente con series de hasta 10 repeticiones. En ejercicios unilaterales especifica si la carga es total, por mano o por pierna. Para Weighted Pull Up introduce el lastre externo: la app suma el peso corporal registrado en esa fecha al estimar el 1RM total del sistema.</p>`;
  }else if(type==='assessments'){
-  title=obj?'Editar evaluación':'Registrar evaluación física';const cap=obj?.capacity||selectedCapacity||'power';const tests=exerciseList().map(e=>({value:e.name,label:e.name}));const defaultTest=exerciseList(cap)[0]?.name||tests[0]?.value||'';html=`<div class="form-grid">${field('Fecha','date',date,'date')}${field('Capacidad','capacity',cap,'select',{options:CAPACITIES.map(c=>({value:c.id,label:c.name}))})}${field('Prueba / ejercicio','test',obj?.test||defaultTest,'select',{options:tests})}${field('Indicador','metric',obj?.metric||'Altura de salto','text',{placeholder:'Ej. Tiempo total, altura, velocidad...'})}${field('Resultado','value',obj?.value??'','number',{step:'any'})}${field('Unidad','unit',obj?.unit||'cm','select',{options:['kg','cm','m','s','km/h','m/s','W','W/kg','ml/kg/min','puntos','reps','%'].map(x=>({value:x,label:x}))})}${field('Distancia (m), para sprint','distance',obj?.distance??'','number',{step:'.1',min:0})}${field('Dirección / lado','side',obj?.side||'','select',{options:['','Derecha','Izquierda','Bilateral','N/A'].map(x=>({value:x,label:x||'No aplica'}))})}${field('Tiempo de vuelo (s)','flightTime',obj?.flightTime??'','number',{step:'.001',min:0})}${field('Tiempo de contacto (s)','contactTime',obj?.contactTime??'','number',{step:'.001',min:0})}${field('Tiempos de sprints (s, separados por comas)','times',obj?.times?.join(', ')||'','text',{full:true,placeholder:'Ej. 3.12, 3.18, 3.24, 3.31'})}${field('Protocolo exacto','protocol',obj?.protocol||'','text',{full:true,placeholder:'Ej. IR1, 20 m ida/vuelta, pausa 20 s...'})}${field('Método / dispositivo','method',obj?.method||'','text',{placeholder:'Fotocélulas, cronómetro, plataforma...'})}<div class="field full"><label>Observaciones / condiciones</label><textarea name="notes" placeholder="Superficie, inclinación, tipo de salida, condiciones, RPE...">${esc(obj?.notes||'')}</textarea></div></div><p class="hint">Para RSA introduce la secuencia completa de tiempos en el campo correspondiente; se calcularán mejor, peor, media, total e índice de decremento. Para CMJ/Drop Jump introduce tiempos de vuelo/contacto si quieres obtener RSI.</p><div class="warning-box">Precaución: el MART requiere cinta preparada para altas velocidades, familiarización y supervisión. No asumas que una cinta convencional es apta.</div>`;
+  title=obj?'Editar evaluación':'Registrar evaluación física';const cap=obj?.capacity||selectedCapacity||'power';html=assessmentFormHtml(cap,obj||{},date);
  }else if(type==='goals'){
   title=obj?'Editar objetivo':'Crear objetivo personal';html=`<div class="form-grid">${field('Nombre del objetivo','name',obj?.name||'','text',{full:true,placeholder:'Ej. Mejorar Back Squat a 170 kg'})}${field('Capacidad','capacity',obj?.capacity||selectedCapacity,'select',{options:CAPACITIES.map(c=>({value:c.id,label:c.name}))})}${field('Prueba / ejercicio','test',obj?.test||'','text',{placeholder:'Ej. CMJ, Sprint 30 m...'})}${field('Ejercicio de fuerza (si aplica)','exercise',obj?.exercise||'','select',{options:[{value:'',label:'No aplica'},...exerciseList('strength').map(e=>({value:e.name,label:e.name}))]})}${field('Indicador','metric',obj?.metric||(obj?.exercise?'1RM estimado':''),'select',{options:['','1RM estimado','1RM real','Mejor carga','Fuerza relativa','Altura de salto','Tiempo','Velocidad media','Distancia','Tiempo medio','Peso','Porcentaje de grasa'].map(x=>({value:x,label:x||'Resultado general'}))})}${field('Unidad','unit',obj?.unit||'kg','select',{options:['kg','cm','m','s','km/h','m/s','W','W/kg','ml/kg/min','%','reps'].map(x=>({value:x,label:x}))})}${field('Valor inicial','initial',obj?.initial??'','number',{step:'any'})}${field('Valor actual manual (si no hay prueba vinculada)','current',obj?.current??'','number',{step:'any'})}${field('Valor objetivo','target',obj?.target??'','number',{step:'any'})}${field('Dirección de mejora','direction',obj?.direction||'higher','select',{options:[{value:'higher',label:'Aumentar el resultado'},{value:'lower',label:'Reducir el resultado'}]})}${field('Fecha inicial','startDate',obj?.startDate||date,'date')}${field('Fecha límite','dueDate',obj?.dueDate||'','date')}${field('Prioridad','priority',obj?.priority||'Media','select',{options:['Baja','Media','Alta'].map(x=>({value:x,label:x}))})}${field('Estado','status',obj?.status||'active','select',{options:[{value:'active',label:'Activo'},{value:'paused',label:'Pausado'},{value:'completed',label:'Completado'}]})}<div class="field full"><label>Descripción / observaciones</label><textarea name="notes">${esc(obj?.notes||'')}</textarea></div></div><p class="hint">Cuando vincules un ejercicio o prueba, el valor actual se actualizará desde el último registro disponible. Evita poner cero como valor inicial si el cálculo porcentual no tiene sentido.</p>`;
  }else if(type==='customExercises'){
@@ -372,14 +603,14 @@ async function importMeasures(file){const rows=csvParse(await file.text());if(ro
 function downloadFile(filename,blob){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)}
 function backup(){const payload={app:'Football Performance Profile',version:1,exportedAt:new Date().toISOString(),data:state};downloadFile(`football-performance-profile-backup-${today()}.json`,new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}));toast('Copia de seguridad exportada')}
 async function restoreBackup(file){try{const payload=JSON.parse(await file.text());const data=payload.data||payload;if(!data||typeof data!=='object'||!Array.isArray(data.weights)||!Array.isArray(data.assessments))throw new Error('Formato de copia no reconocido');if(!confirm('Restaurar esta copia sustituirá los datos actuales de este navegador. ¿Continuar?'))return;state=mergeState(data);await saveState();renderCurrent();toast('Copia restaurada')}catch(e){toast('No se pudo restaurar: archivo no válido')}}
-function handleAction(action,el){if(action==='add-weight')showModal('weights');if(action==='add-strength')showModal('strengthSets');if(action==='add-assessment')showModal('assessments');if(action==='add-goal')showModal('goals');if(action==='add-custom-exercise')showModal('customExercises');if(action==='add-standard')showModal('standards');if(action==='back-evals'){selectedExercise=null;renderEvaluations()}if(action==='save-profile')saveProfile();if(action==='save-nutrition')saveNutrition();if(action==='import-hevy')$('#hevyInput').click();if(action==='import-measurements')$('#measureInput').click();if(action==='backup')backup();if(action==='restore')$('#backupInput').click();if(action==='complete-goal'){const g=state.goals.find(x=>x.id===el.dataset.id);if(g){g.status=g.status==='completed'?'active':'completed';persistRender(g.status==='completed'?'Objetivo completado':'Objetivo reabierto')}}if(action==='map-exercise'){const name=el.dataset.name;const select=document.querySelector(`[data-map-exercise="${CSS.escape(name)}"]`);if(!select?.value){toast('Selecciona un ejercicio para asociar');return}state.strengthSets.forEach(s=>{if((s.rawExercise||s.exercise)===name){s.exercise=select.value;s.mapped=true}});persistRender('Equivalencia guardada')}}
+function handleAction(action,el){if(action==='cloud-signup'){createCloudAccount();return}if(action==='cloud-login'){loginCloudAccount();return}if(action==='cloud-signout'){logoutCloudAccount();return}if(action==='cloud-sync'){syncCloudNow();return}if(action==='add-weight')showModal('weights');if(action==='add-strength')showModal('strengthSets');if(action==='add-assessment')showModal('assessments');if(action==='add-goal')showModal('goals');if(action==='add-custom-exercise')showModal('customExercises');if(action==='add-standard')showModal('standards');if(action==='back-evals'){selectedExercise=null;renderEvaluations()}if(action==='save-profile')saveProfile();if(action==='save-nutrition')saveNutrition();if(action==='import-hevy')$('#hevyInput').click();if(action==='import-measurements')$('#measureInput').click();if(action==='backup')backup();if(action==='restore')$('#backupInput').click();if(action==='complete-goal'){const g=state.goals.find(x=>x.id===el.dataset.id);if(g){g.status=g.status==='completed'?'active':'completed';persistRender(g.status==='completed'?'Objetivo completado':'Objetivo reabierto')}}if(action==='map-exercise'){const name=el.dataset.name;const select=document.querySelector(`[data-map-exercise="${CSS.escape(name)}"]`);if(!select?.value){toast('Selecciona un ejercicio para asociar');return}state.strengthSets.forEach(s=>{if((s.rawExercise||s.exercise)===name){s.exercise=select.value;s.mapped=true}});persistRender('Equivalencia guardada')}}
 function bindEvents(){document.addEventListener('click',e=>{const nav=e.target.closest('[data-page]');if(nav){switchPage(nav.dataset.page);return}const pageLink=e.target.closest('[data-page-link]');if(pageLink){switchPage(pageLink.dataset.pageLink);return}const cap=e.target.closest('[data-capacity]');if(cap){selectedCapacity=cap.dataset.capacity;selectedExercise=null;renderEvaluations();return}const ex=e.target.closest('[data-open-exercise]');if(ex){selectedExercise=ex.dataset.openExercise;renderExerciseDetail();return}const act=e.target.closest('[data-action]');if(act){handleAction(act.dataset.action,act);return}const edit=e.target.closest('[data-edit]');if(edit){showModal(edit.dataset.edit,edit.dataset.id);return}const del=e.target.closest('[data-delete]');if(del){deleteRecord(del.dataset.delete,del.dataset.id);return}const delstd=e.target.closest('[data-delete-standard]');if(delstd){if(confirm('¿Eliminar este baremo?')){state.standards=state.standards.filter(x=>x.id!==delstd.dataset.deleteStandard);persistRender('Baremo eliminado')}return}});
- $('#modalClose').addEventListener('click',closeModal);$('#modalCancel').addEventListener('click',closeModal);$('#modalBackdrop').addEventListener('click',e=>{if(e.target.id==='modalBackdrop')closeModal()});$('#modalForm').addEventListener('submit',submitModal);$('#quickAddBtn').addEventListener('click',()=>showQuickAdd());$('#backupBtn').addEventListener('click',backup);document.body.addEventListener('change',e=>{if(e.target.id==='capacitySelect'){selectedCapacity=e.target.value;renderEvaluations()}});document.body.addEventListener('input',e=>{if(e.target.id==='exerciseSearch'){const pos=e.target.selectionStart;evalSearch=e.target.value;renderEvaluations();const next=$('#exerciseSearch');if(next){next.focus();next.setSelectionRange(pos,pos)}}});$('#backupInput').addEventListener('change',e=>{if(e.target.files[0])restoreBackup(e.target.files[0]);e.target.value=''});$('#hevyInput').addEventListener('change',e=>{if(e.target.files[0])importHevy(e.target.files[0]);e.target.value=''});$('#measureInput').addEventListener('change',e=>{if(e.target.files[0])importMeasures(e.target.files[0]);e.target.value=''});
+ $('#modalClose').addEventListener('click',closeModal);$('#modalCancel').addEventListener('click',closeModal);$('#modalBackdrop').addEventListener('click',e=>{if(e.target.id==='modalBackdrop')closeModal()});$('#modalForm').addEventListener('submit',submitModal);$('#quickAddBtn').addEventListener('click',()=>showQuickAdd());$('#backupBtn').addEventListener('click',backup);document.body.addEventListener('change',e=>{if(e.target.id==='capacitySelect'){selectedCapacity=e.target.value;renderEvaluations()}if(e.target.name==='capacity'&&currentEdit?.type==='assessments')refreshAssessmentFields()});document.body.addEventListener('input',e=>{if(e.target.id==='exerciseSearch'){const pos=e.target.selectionStart;evalSearch=e.target.value;renderEvaluations();const next=$('#exerciseSearch');if(next){next.focus();next.setSelectionRange(pos,pos)}}});$('#backupInput').addEventListener('change',e=>{if(e.target.files[0])restoreBackup(e.target.files[0]);e.target.value=''});$('#hevyInput').addEventListener('change',e=>{if(e.target.files[0])importHevy(e.target.files[0]);e.target.value=''});$('#measureInput').addEventListener('change',e=>{if(e.target.files[0])importMeasures(e.target.files[0]);e.target.value=''});
  document.body.addEventListener('change',e=>{if(e.target.id==='formulaSelect'){state.settings.formula=e.target.value;persistRender('Fórmula de 1RM actualizada')}if(e.target.id==='evoMetricSelect'){evoMetric=e.target.value;renderEvolution()}if(e.target.id==='evoRangeSelect'){evoRange=e.target.value;renderEvolution()}});
 }
 function showQuickAdd(){currentEdit=null;$('#modalTitle').textContent='¿Qué quieres registrar?';$('#modalFields').innerHTML=`<div class="quick-add-grid"><button type="button" class="quick-add-option" data-action="add-weight"><span class="quick-add-symbol">↕</span><span><b>Peso y composición</b><small>Medición corporal fechada</small></span></button><button type="button" class="quick-add-option" data-action="add-strength"><span class="quick-add-symbol">＋</span><span><b>Serie de fuerza</b><small>Carga, repeticiones y 1RM</small></span></button><button type="button" class="quick-add-option" data-action="add-assessment"><span class="quick-add-symbol">⌗</span><span><b>Evaluación física</b><small>Test, resultado y protocolo</small></span></button><button type="button" class="quick-add-option" data-action="add-goal"><span class="quick-add-symbol">◎</span><span><b>Objetivo personal</b><small>Meta, valor y fecha objetivo</small></span></button></div>`;$('#modalForm .form-actions').style.display='none';$('#modalBackdrop').classList.add('open')}
 function setupPWA(){if('serviceWorker'in navigator&&location.protocol!=='file:'){navigator.serviceWorker.register('./sw.js').catch(e=>console.warn('SW no registrado',e))}window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();pendingInstall=e;$('#installBanner').classList.add('show')});$('#installBtn').addEventListener('click',async()=>{if(pendingInstall){pendingInstall.prompt();await pendingInstall.userChoice;pendingInstall=null;$('#installBanner').classList.remove('show')}else{toast('Usa el menú del navegador y selecciona “Instalar aplicación” o “Añadir a pantalla de inicio”.')}});if(window.matchMedia('(display-mode: standalone)').matches)$('#installBanner').classList.remove('show')}
-async function init(){await loadState();bindEvents();setupPWA();renderCurrent();}
+async function init(){await loadState();bindEvents();setupPWA();await initCloud();renderCurrent();document.addEventListener('visibilitychange',syncCloudOnFocus);window.addEventListener('online',syncCloudOnFocus)}
 init();
 </script>
 </body>
