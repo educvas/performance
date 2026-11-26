@@ -1,5 +1,12 @@
-const CACHE_NAME = 'football-performance-profile-v3';
-const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+const CACHE_NAME = 'football-performance-profile-v4-cloud2';
+const APP_SHELL = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './cloud-config.js',
+  './icons/icon-192.svg',
+  './icons/icon-512.svg'
+];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)));
   self.skipWaiting();
