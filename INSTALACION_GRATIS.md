@@ -1,32 +1,42 @@
-# Publicar e instalar Football Performance Profile gratis
+# Instalación y publicación de Football Performance Profile
 
-La aplicación no necesita API de pago, base de datos contratada ni servidor propio. Para que el navegador permita **instalarla como PWA** en móvil y PC, necesita una URL HTTPS. Una opción gratuita es GitHub Pages.
+## GitHub Pages
 
-## Publicación con GitHub Pages
+El repositorio `educvas/performance` ya contiene la versión actual de la app. Para publicarla:
+1. Abre el repositorio en GitHub.
+2. Entra en **Settings → Pages**.
+3. En **Build and deployment**, elige **Deploy from a branch**.
+4. Selecciona rama `main` y carpeta `/(root)`, y pulsa **Save**.
+5. Cuando Pages termine el despliegue, abre:
 
-1. Crea una cuenta gratuita en GitHub si aún no tienes una.
-2. Crea un repositorio nuevo y selecciona **Public**. Ponle, por ejemplo, `football-performance-profile`.
-3. Descomprime `football-performance-profile.zip` en el ordenador.
-4. Dentro del repositorio, pulsa **Add file → Upload files** y sube los archivos y carpetas que hay dentro de la carpeta (el `index.html` debe quedar en la raíz del repositorio).
-5. Pulsa **Commit changes**.
-6. Abre **Settings → Pages**.
-7. En **Build and deployment**, selecciona **Deploy from a branch**.
-8. Elige la rama `main` y la carpeta `/(root)`, y pulsa **Save**.
-9. Cuando GitHub publique el sitio, aparecerá una URL parecida a `https://TU-USUARIO.github.io/football-performance-profile/`.
-10. Abre esa dirección en el móvil y en el PC.
+   **https://educvas.github.io/performance/**
 
-**Importante sobre privacidad:** con GitHub Free el repositorio debe ser público para usar Pages. El código publicado será visible para cualquiera, pero la aplicación no sube tus mediciones ni las guarda en GitHub: cada navegador guarda sus propios datos localmente. No subas nunca un archivo JSON de copia de seguridad al repositorio.
+El repositorio es público y el código será visible. No subas copias JSON, mediciones ni contraseñas a GitHub.
+
+## Configuración única de Supabase
+
+En el panel de Supabase del proyecto `performance`, abre **Authentication → URL Configuration**:
+- **Site URL:** `https://educvas.github.io/performance/`
+- **Redirect URLs:** añade `https://educvas.github.io/performance/**`
+
+La tabla `public.fpp_user_data`, RLS y las políticas por usuario ya están preparadas en el proyecto. El archivo `cloud-config.js` contiene solo la URL del proyecto y la Publishable key pública; no pegues una clave `service_role`.
+
+## Crear cuenta y usar dos dispositivos
+
+1. Abre la PWA publicada.
+2. Entra en **Mi perfil → Sincronización en la nube**.
+3. Crea una cuenta con tu correo y contraseña. Confirma el correo si Supabase te lo solicita.
+4. Inicia sesión.
+5. En tu segundo dispositivo, abre la misma URL e inicia sesión con la misma cuenta.
+
+Si ambos sitios (local y nube) contienen datos, se te preguntará qué versión conservar. Exporta antes una copia JSON. La sincronización guarda un estado completo por usuario; no trabajes en paralelo sin conexión en dos dispositivos con la misma cuenta.
 
 ## Instalar
 
-- **Android:** abre la URL en Chrome → menú ⋮ → *Instalar aplicación* o *Añadir a pantalla de inicio*.
-- **iPhone:** abre la URL en Safari → *Compartir* → *Añadir a pantalla de inicio*.
-- **Windows / macOS:** abre la URL en Chrome o Edge → icono *Instalar* de la barra de direcciones o menú del navegador.
+- Android/Chrome: menú ⋮ → **Instalar aplicación** o **Añadir a pantalla de inicio**.
+- iPhone/Safari: **Compartir** → **Añadir a pantalla de inicio**.
+- Escritorio: usa el icono **Instalar** de Chrome/Edge cuando aparezca.
 
-## Mover el expediente entre dispositivos
+## Uso local
 
-1. En el dispositivo de origen: **Mi perfil → Exportar copia**.
-2. Pasa el archivo `.json` al otro dispositivo mediante un medio privado.
-3. En el dispositivo de destino: **Mi perfil → Restaurar copia** y elige el JSON.
-
-La restauración sustituye los datos locales de ese navegador. Guarda una copia antes de restaurar.
+Sin iniciar sesión, la app sigue funcionando y conserva datos en el navegador actual. La copia local no se comparte automáticamente con otro navegador; usa Exportar copia / Restaurar copia o inicia sesión para sincronizar.
